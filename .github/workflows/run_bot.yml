@@ -30,6 +30,7 @@ on:
           - obychnyy    # обычная работа: находки + новости
           - novosti     # только новости для газеты
           - proverka    # только проверить источники, ничего не менять
+          - lifecycle_check # проверка двух новых вебхуков без записи
           - test        # отправить по одной тестовой строке в sbor_ai и gazeta
 
 permissions:
@@ -41,6 +42,7 @@ concurrency:
 
 jobs:
   run-bot:
+    if: github.event.inputs.rezhim != 'lifecycle_check'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -56,13 +58,26 @@ jobs:
       - name: Install dependencies
         run: pip install requests groq feedparser
 
+      - name: Check Lifecycle configuration
+        if: vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle'
+        env:
+          URL: ${{ secrets.LIFECYCLE_WEBHOOK_URL }}
+          KEY: ${{ secrets.LIFECYCLE_WEBHOOK_KEY }}
+          NEWS_URL: ${{ secrets.LIFECYCLE_NEWS_WEBHOOK_URL }}
+          NEWS_KEY: ${{ secrets.LIFECYCLE_NEWS_WEBHOOK_KEY }}
+        run: |
+          if [ -z "$URL" ] || [ -z "$KEY" ] || [ -z "$NEWS_URL" ] || [ -z "$NEWS_KEY" ]; then
+            echo "::error::Missing Lifecycle configuration"
+            exit 1
+          fi
+
       - name: Run Bot
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          WEBHOOK_URL:  ${{ secrets.WEBHOOK_URL }}
-          WEBHOOK_KEY:  ${{ secrets.WEBHOOK_KEY }}
-          NEWS_WEBHOOK_URL: ${{ secrets.NEWS_WEBHOOK_URL }}
-          NEWS_WEBHOOK_KEY: ${{ secrets.NEWS_WEBHOOK_KEY }}
+          WEBHOOK_URL:  ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_WEBHOOK_URL || secrets.WEBHOOK_URL }}
+          WEBHOOK_KEY:  ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_WEBHOOK_KEY || secrets.WEBHOOK_KEY }}
+          NEWS_WEBHOOK_URL: ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_NEWS_WEBHOOK_URL || secrets.NEWS_WEBHOOK_URL }}
+          NEWS_WEBHOOK_KEY: ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_NEWS_WEBHOOK_KEY || secrets.NEWS_WEBHOOK_KEY }}
           # По расписанию режим всегда обычный.
           # При ручном запуске берётся тот, что выбран в списке.
           MODE: ${{ github.event.inputs.rezhim || 'obychnyy' }}
@@ -79,3 +94,40 @@ jobs:
           git config --local user.name "GitHub Action"
           for f in seen_posts.json README.md news_seen.json; do if [ -f "$f" ]; then git add "$f"; fi; done
           git diff --staged --quiet || (git commit -m "Update seen posts log" && git push)
+
+  lifecycle-check:
+    if: github.event.inputs.rezhim == 'lifecycle_check'
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Verify webhook credentials, queues and target workbook
+        env:
+          SBOR_URL: ${{ secrets.LIFECYCLE_WEBHOOK_URL }}
+          SBOR_KEY: ${{ secrets.LIFECYCLE_WEBHOOK_KEY }}
+          GAZETA_URL: ${{ secrets.LIFECYCLE_NEWS_WEBHOOK_URL }}
+          GAZETA_KEY: ${{ secrets.LIFECYCLE_NEWS_WEBHOOK_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request
+          expected_book = '1_UtUqVv8cNlxPa_8ylw2kYGq5sgszKdLxq05dxgN2eo'
+          urls = [os.environ[p + '_URL'] for p in ('SBOR', 'GAZETA')]
+          if len(set(urls)) != 2:
+              raise SystemExit('Expected distinct webhook URLs')
+          for prefix, queue in [('SBOR', 'sbor_ai'), ('GAZETA', 'gazeta')]:
+              url = os.environ[prefix + '_URL']
+              key = os.environ[prefix + '_KEY']
+              if not key or not re.fullmatch(r'https://script\.google\.com/macros/s/[\w-]+/exec', url):
+                  raise SystemExit(f'{queue}: invalid webhook configuration')
+              try:
+                  request = urllib.request.Request(url, json.dumps({'action': 'preflight', 'key': key}).encode(), {'Content-Type':'application/json'})
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      result = json.load(response)
+              except Exception:
+                  raise SystemExit(f'{queue}: webhook unavailable') from None
+              if result.get('status') != 'success' or result.get('queue') != queue or result.get('book') != expected_book:
+                  raise SystemExit(f'{queue}: endpoint, credentials or workbook mismatch')
+              if result.get('layout') not in ('legacy', 'compatible'):
+                  raise SystemExit(f'{queue}: workbook layout rejected')
+              print(f"{queue}: verified, layout={result['layout']}, active={result['live']}")
+          PY
