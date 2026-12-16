@@ -966,6 +966,26 @@ def avto_reshenie(r, k, uzhe):
     return False, f"{izd or 'издание'} нет в списке надёжных, и пишет только оно"
 
 
+def gazeta_queue_item(item, auto_allowed, reason, lifecycle):
+    """Keep the Lifecycle collector on its draft-only contract."""
+    out = dict(item)
+    if not lifecycle:
+        out["status"] = "да" if auto_allowed else ""
+        return out
+    out["status"] = "черновик"
+    reason = " ".join(str(reason).split()).replace("·", "—")
+    if auto_allowed:
+        reason = "Lifecycle: нужна редакторская публикация; правило ИИ: " + reason
+    earlier = str(out.get("note") or "").strip()
+    out["note"] = "причина: " + reason + (" · " + earlier if earlier else "")
+    return out
+
+
+def scout_queue_items(items, lifecycle):
+    """Arrival does not imply review, acceptance, or a published map point."""
+    return [{**item, "status": "новое"} for item in items] if lifecycle else items
+
+
 def sobrat_novosti(client, seen_posts, obrabotano):
     """Читает новостные ленты, отбирает громкое. Возвращает черновики."""
     if not NEWS_WEBHOOK_URL:
@@ -1046,12 +1066,14 @@ def sobrat_novosti(client, seen_posts, obrabotano):
                 print("  Повтор новости, которая уже есть в газете.")
                 continue
             avto, pochemu = avto_reshenie(r, k, uzhe)
-            r["status"] = "да" if avto else ""
-            if avto:
+            lifecycle = os.environ.get("COLLECTPIN_QUEUE_BACKEND") == "lifecycle"
+            r = gazeta_queue_item(r, avto, pochemu, lifecycle)
+            if r["status"] == "да":
                 uzhe.append("__avto__" + datetime.now(timezone.utc).strftime("%Y-%m-%d"))
                 print(f"  📰 Громкость {r['hype']}: {r['title_ru']} — на сайт (авто: {pochemu})")
             else:
-                print(f"  📰 Громкость {r['hype']}: {r['title_ru']} — черновик ({pochemu})")
+                prichina = r["note"].split(" · ", 1)[0] if lifecycle else pochemu
+                print(f"  📰 Громкость {r['hype']}: {r['title_ru']} — черновик ({prichina})")
             gotovo.append(r)
             uzhe.append(r["title_en"])
         time.sleep(2)
@@ -1216,7 +1238,8 @@ def rezhim_obychnyy(tolko_novosti=False):
 
     if ai_results:
         print(f"\nОтправляю кандидатов: {len(ai_results)}")
-        if not send_to_sheet(ai_results):
+        lifecycle = os.environ.get("COLLECTPIN_QUEUE_BACKEND") == "lifecycle"
+        if not send_to_sheet(scout_queue_items(ai_results, lifecycle)):
             print("Отправка не удалась. Список прочитанного НЕ сохраняю,")
             print("чтобы находки не потерялись — попробуем в следующий раз.")
             OTCHET["zametki"].append("Таблица не приняла находки — повтор в следующий запуск")

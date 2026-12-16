@@ -73,6 +73,7 @@ jobs:
 
       - name: Run Bot
         env:
+          COLLECTPIN_QUEUE_BACKEND: ${{ vars.COLLECTPIN_QUEUE_BACKEND || 'legacy' }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           WEBHOOK_URL:  ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_WEBHOOK_URL || secrets.WEBHOOK_URL }}
           WEBHOOK_KEY:  ${{ vars.COLLECTPIN_QUEUE_BACKEND == 'lifecycle' && secrets.LIFECYCLE_WEBHOOK_KEY || secrets.WEBHOOK_KEY }}
