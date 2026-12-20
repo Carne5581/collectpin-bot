@@ -2,23 +2,23 @@
 
 Этот файл бот переписывает после каждого запуска. Здесь видно, жив ли он.
 
-**Последний запуск:** 20.12.2026 10:10 по Москве, режим `obychnyy`
+**Последний запуск:** 20.12.2026 16:15 по Москве, режим `obychnyy`
 
 | Источник | | |
 |---|---|---|
 | Новости · Rockstar | ✓ | 12 записей |
 | Новости · GTA 6 (англ.) | ✓ | 100 записей |
 | Новости · GTA 6 (рус.) | ✓ | 100 записей |
-| Гайды · PowerPyx | ✓ | 10 записей, новых 0 |
+| Гайды · PowerPyx | ✗ | сбой связи: HTTPSConnectionPool(host='www.powerpyx.com', port=443): Max retries exceeded with url: /?s=GTA+6&feed=rss2 (Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired (_ssl.c:1011)'))) |
 | Гайды · Rare Thief | ✓ | 10 записей, новых 0 |
-| YouTube · GTA Series Videos | ✗ | ответ 503; по @GTASeriesVideos найден UCuWcjpKbIDAbZfHoru1toFg, но лента тоже не ответила: ответ 503 |
-| YouTube · PowerPyx | ✗ | ответ 503; по @PowerPyx найден UCWBA1-H9A5IldSb3tNwQmtQ, но лента тоже не ответила: ответ 503 |
-| YouTube · TGG | ✗ | ответ 503; по @TGG найден UChLDRvS2OeJ0f5Xi2j7uofA, но лента тоже не ответила: ответ 503 |
-| Google Новости · GTA 6 location/found/map | ✓ | 100 записей, новых 70 |
+| YouTube · GTA Series Videos | ✓ | 15 записей, новых 14 |
+| YouTube · PowerPyx | ✓ | 15 записей, новых 15 |
+| YouTube · TGG | ✓ | 15 записей, новых 15 |
+| Google Новости · GTA 6 location/found/map | ✓ | 100 записей, новых 69 |
 
-- ИИ ответил: **10** раз, ошибок: **1**, модель `openai/gpt-oss-20b`
+- ИИ ответил: **8** раз, ошибок: **3**, модель `openai/gpt-oss-20b`
 - Находок отправлено в `sbor_ai`: **0**
-- Новостей отправлено в `gazeta`: **3**, из них сразу на сайт: **0**
+- Новостей отправлено в `gazeta`: **1**, из них сразу на сайт: **0**
 - ⚠️ все модели упёрлись в лимит Groq
 
 Строка с ✗ — источник не ответил. Если ✗ держится несколько дней подряд,
