@@ -764,13 +764,13 @@ def send_to_sheet(ai_results):
         r = requests.post(WEBHOOK_URL,
                           json={"key": WEBHOOK_KEY, "items": ai_results},
                           timeout=60)
-    except Exception as e:
-        print(f"Вебхук недоступен: {e}")
+    except Exception:
+        # An exception can contain the private deployment URL.
+        print("sbor_ai: transport_error. Квитанции нет, пакет сохранится для повтора.")
         return False
 
     if r.status_code != 200:
         print(f"Таблица ответила кодом {r.status_code}. Находки НЕ записаны.")
-        print(f"Ответ: {r.text[:300]}")
         return False
 
     try:
@@ -779,13 +779,17 @@ def send_to_sheet(ai_results):
         print("Таблица ответила не JSON. Обычно это значит, что вебхук")
         print("развёрнут с доступом «только для меня» вместо «для всех»,")
         print("или после правки скрипта не сделали Deploy → New version.")
-        print(f"Ответ: {r.text[:300]}")
         return False
 
     if not isinstance(otvet, dict) or otvet.get("status") != "success":
-        print("Таблица отказалась записывать пакет находок.")
-        if "пароль" in str(otvet):
-            print("Пароль в Apps Script и секрет WEBHOOK_KEY на GitHub — разные.")
+        # Never log a remote body, URL, source, credential, or arbitrary error text.
+        # A retry reply covers multiple server conditions; it is not a diagnosis.
+        code = otvet.get("error") if isinstance(otvet, dict) else None
+        allowed = ("unauthorized", "invalid_payload", "invalid_action", "invalid_item",
+                   "invalid_test_sheet", "retry", "unauthorized_processor",
+                   "invalid_updates", "processing_failed")
+        safe = code if isinstance(code, str) and code in allowed else "unknown_response"
+        print(f"Таблица отказалась записывать пакет находок. sbor_ai: {safe}.")
         return False
 
     added, skipped = otvet.get("dobavleno"), otvet.get("propuscheno")
