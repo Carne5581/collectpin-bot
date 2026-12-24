@@ -7,6 +7,7 @@ import requests
 import feedparser
 import time
 import difflib
+import scout_queue as sq
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote_plus, urlparse
 from groq import Groq
@@ -265,7 +266,7 @@ def pauza_dlya(url):
             return sek
     return PAUZA_PO_UMOLCHANIYU
 
-KEYWORDS = ["found", "location", "map", "collectible", "hidden", "secret",
+KEYWORDS = ["found", "where to find", "location", "map", "collectible", "hidden", "secret",
             "stash", "wyman", "coordinate", "x:", "y:", "guide", "easter egg"]
 
 
@@ -275,16 +276,19 @@ def load_seen_posts():
     if os.path.exists(LOG_FILE):
         try:
             with open(LOG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                if not isinstance(data, list) or not all(isinstance(x, str) for x in data):
+                    raise ValueError("Invalid seen post IDs")
+                return data
         except Exception as e:
-            print(f"Не смог прочитать {LOG_FILE}: {e}. Начинаю с пустого списка.")
-            return []
+            raise ValueError(f"Не смог прочитать {LOG_FILE}; останавливаю запуск без перезаписи.") from e
     return []
 
 
 def save_seen_posts(seen_list):
-    with open(LOG_FILE, "w", encoding="utf-8") as f:
+    with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as f:
         json.dump(seen_list[-5000:], f)
+    os.replace(LOG_FILE + ".tmp", LOG_FILE)
 
 
 def extract_image_from_html(raw):
@@ -329,10 +333,16 @@ def youtube_id_po_imeni(imya):
 
 def fetch_feed(source, popytok=3):
     feed, oshibka = _fetch_feed(source, popytok)
-    if oshibka and source.get("yt"):
+    # Scheduled scans avoid long retry loops for transient 429/503. Keep the
+    # channel-ID recovery for missing/empty feeds; diagnostics retain full fallback.
+    recovery = oshibka and (popytok > 1 or oshibka.startswith("ответ 404")
+                            or oshibka.startswith("ответ 200, но записей ноль"))
+    if recovery and source.get("yt"):
         nomer = youtube_id_po_imeni(source["yt"])
         if nomer:
             novyy = dict(source, url="https://www.youtube.com/feeds/videos.xml?channel_id=" + nomer)
+            if popytok == 1 and novyy["url"] == source["url"]:
+                return None, f"{oshibka}; номер канала подтверждён ({nomer})"
             feed2, oshibka2 = _fetch_feed(novyy, popytok)
             if not oshibka2:
                 print(f"    {source['yt']}: номер канала {nomer} — поправь его в SOURCES")
@@ -506,69 +516,85 @@ II_DEDLAYN = 7 * 60
 
 def vybrat_modeli(client):
     """Спрашивает у Groq, какие модели сейчас есть, и строит порядок:
-    сначала наши любимые из GROQ_MODELS, затем любые другие текстовые."""
+    используем только доступные модели из настроенного списка GROQ_MODELS."""
     global GROQ_MODELS
     try:
         est = [m.id for m in client.models.list().data]
     except Exception as e:
         print(f"Список моделей Groq не получен ({str(e)[:120]}), беру свой.")
         return
-    lishnie = ("whisper", "guard", "tts", "playai", "orpheus", "prompt", "distil", "compound", "allam")
-    tekstovye = [m for m in est if not any(x in m.lower() for x in lishnie)]
+    # Do not silently add an unconfigured hosted model to the owner's pool.
     nashi = [m for m in GROQ_MODELS if m in est]
-    drugie = sorted(m for m in tekstovye if m not in nashi)
     ubrany = [m for m in GROQ_MODELS if m not in est]
     if ubrany:
         OTCHET["zametki"].append("Groq больше не даёт: " + ", ".join(ubrany))
-    GROQ_MODELS = (nashi + drugie)[:5] or GROQ_MODELS
+    GROQ_MODELS = nashi[:5]
     print("Модели ИИ по порядку: " + ", ".join(GROQ_MODELS))
-II_STOP = False   # все модели упёрлись в лимит — до конца запуска не трогаем ИИ
+
+
+# One shared ceiling in ordinary mode: failovers cost a slot too.
+II_STOP = False
+AI_USED = 0
+AI_LIMIT = NEWS_ZA_RAZ
+AI_LANE = "sbor"
+MODEL_FAILURES = {}
+
+
+def ai_available():
+    return not II_STOP and AI_USED < AI_LIMIT and time.time() - START < II_DEDLAYN
 
 
 def sprosit_ii(client, prompt):
-    """Спрашивает модели по очереди. Возвращает dict или None."""
-    global II_STOP
-    if II_STOP:
+    """No implicit SDK retry; a model with a provider failure is cooled for this run."""
+    global II_STOP, AI_USED
+    if not ai_available() or client is None:
         return None
-    if time.time() - START > II_DEDLAYN:
+    if not GROQ_MODELS:
         II_STOP = True
-        OTCHET["zametki"].append("время запуска вышло — остальное в следующий раз")
+        OTCHET["ii_oshibki"] += 1
+        OTCHET["zametki"].append("нет доступных моделей из настроенного списка")
         return None
-    limit_u_vseh = True
     for model in GROQ_MODELS:
         if model in MERTVYE_MODELI:
             continue
+        if not ai_available():
+            return None
+        AI_USED += 1
+        counts = OTCHET.setdefault("ai_calls", {})
+        counts[AI_LANE] = counts.get(AI_LANE, 0) + 1
         try:
             otvet = client.chat.completions.create(
-                messages=[{"role": "user", "content": prompt}],
-                model=model,
-                temperature=0.0,
-                response_format={"type": "json_object"},
-            )
+                messages=[{"role": "user", "content": prompt}], model=model,
+                temperature=0.0, response_format={"type": "json_object"})
             data = json.loads(otvet.choices[0].message.content.strip())
+            if not isinstance(data, dict):
+                raise ValueError("Not a JSON object")
             OTCHET["ii_ok"] += 1
             OTCHET["model"] = model
             return data
         except Exception as e:
-            tekst = str(e).lower()
-            if any(k in tekst for k in ["decommission", "model_not_found", "does not exist", "not found", "unsupported"]):
-                print(f"  Модель {model} недоступна: {str(e)[:160]}. Беру следующую.")
-                MERTVYE_MODELI.add(model)
-                OTCHET["zametki"].append(f"модель {model} недоступна")
-                continue
-            if "429" in tekst or "rate limit" in tekst or "rate_limit" in tekst:
-                print(f"  Модель {model} упёрлась в лимит. Беру следующую.")
-                MERTVYE_MODELI.add(model)
-                continue
-            limit_u_vseh = False
-            print(f"  Ошибка ИИ ({model}): {str(e)[:200]}")
+            status = getattr(e, "status_code", None)
+            msg = str(e).lower()
+            if status == 429 or any(t in msg for t in ("429", "rate_limit", "rate limit")):
+                reason = "лимит"
+            elif status == 404 or any(t in msg for t in ("decommission", "model_not_found",
+                                                         "not found", "does not exist", "unsupported")):
+                reason = "модель недоступна"
+            elif status in (401, 403):
+                reason = "доступ отклонён"
+                II_STOP = True
+            elif isinstance(e, (ValueError, KeyError, IndexError, AttributeError)):
+                # One bad response is not evidence that the whole model is unavailable.
+                OTCHET["ii_oshibki"] += 1
+                return None
+            else:
+                reason = "временная ошибка провайдера"
             OTCHET["ii_oshibki"] += 1
-            return None
-    if limit_u_vseh:
-        II_STOP = True
-        OTCHET["zametki"].append("все модели упёрлись в лимит Groq")
-        print("  Все модели недоступны или упёрлись в лимит — ИИ до конца запуска не трогаю.")
-    OTCHET["ii_oshibki"] += 1
+            MERTVYE_MODELI.add(model)
+            MODEL_FAILURES[model] = reason
+            if II_STOP:
+                return None
+    II_STOP = True
     return None
 
 
@@ -608,6 +634,27 @@ def guide_candidate(post):
         "source_url": post["link"],
         "image_url": post["image_url"],
     }
+
+
+def direct_video_reference(post):
+    """A trusted channel's explicit GTA VI location guide, for manual review only.
+    Queue a link, not a confirmed map point: no invented coordinates or items.
+    """
+    when = post.get("published")
+    if (post.get("yt_handle") not in {"@GTASeriesVideos", "@PowerPyx", "@TGG"}
+            or not when or when.date() < SEARCH_START.date()):
+        return None
+    match = re.fullmatch(r"https://www\.youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})", post["link"])
+    if not match or match[1] != post.get("yt_id"):
+        return None
+    title = post["title"]
+    if (not sq.GAME.search(title)
+            or not re.search(r"\b(?:locations?|where to find)\b", title, re.I)
+            or re.search(r"\b(?:rumou?rs?|leaks?|trailers?|predictions?|speculation|"
+                         r"real[- ]life|gta\s*(?:v|5|online)|mods?|fivem)\b|\?", title, re.I)):
+        return None
+    return dict(name=title, category="", region="", coord_x="", coord_y="",
+                evidence=title, source_url=post["link"], image_url=post.get("image_url", ""))
 
 
 def analyze_with_ai(client, post):
@@ -651,21 +698,38 @@ def analyze_with_ai(client, post):
         if data is None:
             return None
 
-        if not data.get("is_candidate"):
+        if not isinstance(data.get("is_candidate"), bool):
+            return None  # malformed output is not a negative classification
+        if not data["is_candidate"]:
             return False
 
         # Вторая линия обороны: не полагаемся на то, что модель
         # правильно поняла правило. 17 августа она пропустила восемь
         # находок из GTA 5 с сабреддита r/chiliadmystery — все реальные,
         # но не из той игры. Проверяем поле game сами.
-        igra = str(data.get("game", "")).lower()
-        nasha = any(k in igra for k in ["gta 6", "gta6", "gta vi", "gtavi", "grand theft auto vi"])
-        if not nasha:
-            print(f"  Отбраковано: пост про «{data.get('game', '?')}», а не про GTA 6.")
+        igra = str(data.get("game", "")).strip()
+        if not re.fullmatch(r"(?:gta\s*(?:6|vi)|grand theft auto (?:vi|6))", igra, re.I):
             return False
-
         full_text = post["title"] + " " + post["text"]
-        data["evidence"] = verify_evidence(data.get("evidence", ""), full_text)
+        ev = data.get("evidence")
+        if (not isinstance(ev, str) or not re.search(r"\w", ev)
+                or verify_evidence(ev, full_text) != ev
+                or not isinstance(data.get("name"), str) or not data["name"].strip()):
+            return None  # do not deliver an invented quote as an observed finding
+        for axis in ("x", "y"):
+            coordinate = str(data.get("coord_" + axis, "")).strip()
+            if coordinate and not re.search(r"\b" + axis + r"\s*[:=]\s*"
+                    + re.escape(coordinate) + r"(?![\d.])", full_text, re.I):
+                data["coord_x"] = data["coord_y"] = ""
+                break
+        if not all(str(data.get(field, "")).strip() for field in ("coord_x", "coord_y")):
+            data["coord_x"] = data["coord_y"] = ""
+        # Do not let a malformed model field poison an entire webhook batch.
+        for field in ("name", "category", "region", "coord_x", "coord_y", "evidence"):
+            value = data.get(field)
+            if value is not None and (not isinstance(value, (str, int, float))
+                                      or isinstance(value, bool) or len(str(value)) > 45000):
+                return None
         data.pop("game", None)          # в лист не уходит, колонки не меняются
         data["source_url"] = post["link"]
         data["image_url"] = post["image_url"]
@@ -718,12 +782,18 @@ def send_to_sheet(ai_results):
         print(f"Ответ: {r.text[:300]}")
         return False
 
-    if otvet.get("status") != "success":
-        print(f"Таблица отказалась записывать: {otvet}")
+    if not isinstance(otvet, dict) or otvet.get("status") != "success":
+        print("Таблица отказалась записывать пакет находок.")
         if "пароль" in str(otvet):
             print("Пароль в Apps Script и секрет WEBHOOK_KEY на GitHub — разные.")
         return False
 
+    added, skipped = otvet.get("dobavleno"), otvet.get("propuscheno")
+    if (type(added) is not int or type(skipped) is not int
+            or min(added, skipped) < 0 or added + skipped != len(ai_results)):
+        print("Неполная квитанция sbor_ai: сохраняю пакет для повтора.")
+        return False
+    OTCHET["sbor_receipt"] = (added, skipped)
     print(f"Таблица приняла. Добавлено: {otvet.get('dobavleno')}, "
           f"пропущено (повторы и без источника): {otvet.get('propuscheno')}")
     return True
@@ -1003,7 +1073,7 @@ def sobrat_novosti(client, seen_posts, obrabotano):
     print("=" * 64)
     kandidaty = []
     for source in NEWS_SOURCES:
-        feed, oshibka = fetch_feed(source)
+        feed, oshibka = fetch_feed(source, popytok=1)
         if oshibka:
             print(f"  ✗ {source['name']}: {oshibka}")
             OTCHET["istochniki"].append((source["name"], False, oshibka))
@@ -1038,8 +1108,10 @@ def sobrat_novosti(client, seen_posts, obrabotano):
         k["ohvat"] = len({(o.get("izdanie") or o["link"]).lower() for o in kandidaty if pohozhe(k["title"], o["title"])})
     otobrany, ostalos = [], []
     for k in kandidaty:
-        if any(pohozhe(k["title"], z) for z in uzhe[-400:]) or any(pohozhe(k["title"], o["title"]) for o in otobrany):
+        if any(pohozhe(k["title"], z) for z in uzhe[-400:]):
             obrabotano.append(k["id"])
+            continue
+        if any(pohozhe(k["title"], o["title"]) for o in otobrany):
             continue
         (otobrany if len(otobrany) < NEWS_ZA_RAZ else ostalos).append(k)
     # Не влезшие в лимит не помечаем — заберём в следующий запуск.
@@ -1048,6 +1120,8 @@ def sobrat_novosti(client, seen_posts, obrabotano):
     v_gazete = zagolovki_v_gazete() if otobrany else []
     gotovo = []
     for k in otobrany:
+        if not ai_available():
+            break
         print(f"Новость? {k['title'][:80]}")
         uzhe_est = v_gazete + [g["title_en"] + " / " + g["title_ru"] for g in gotovo]
         r = analyze_news(client, k, uzhe_est)
@@ -1105,6 +1179,14 @@ def zapisat_otchet(rezhim):
         f"- Новостей отправлено в `gazeta`: **{OTCHET['novosti']}**"
         + (f", из них сразу на сайт: **{OTCHET.get('avto', 0)}**" if OTCHET['novosti'] else ""),
     ]
+    usage = OTCHET.get("ai_calls", {})
+    stroki.append(f"- Запросов к ИИ (включая ошибки): находки {usage.get('sbor', 0)}, новости {usage.get('news', 0)}; общий предел {NEWS_ZA_RAZ}.")
+    if "sbor_receipt" in OTCHET:
+        added, skipped = OTCHET["sbor_receipt"]
+        stroki.append(f"- Квитанция sbor_ai: добавлено {added}, пропущено вебхуком {skipped}.")
+    if "pending" in OTCHET:
+        stroki.append(f"- Прямых гайдов передано на ручную проверку без ИИ: {OTCHET.get('direct', 0)}.")
+        stroki.append(f"- Сохранённых ссылок в очереди находок: {OTCHET['pending']}, из них вне текущих лент: {OTCHET['off_feed']}.")
     for z in OTCHET["zametki"]:
         stroki.append(f"- ⚠️ {z}")
     stroki += ["", "Строка с ✗ — источник не ответил. Если ✗ держится несколько дней подряд,",
@@ -1115,20 +1197,8 @@ def zapisat_otchet(rezhim):
 
 # ── РЕЖИМ: ОБЫЧНЫЙ ──────────────────────────────────────────
 
-def rezhim_obychnyy(tolko_novosti=False):
-    if not GROQ_API_KEY:
-        print("GROQ_API_KEY не задан. Без него анализировать нечем.")
-        sys.exit(1)
-
-    # max_retries=0: на лимите Groq сам ждал минутами, и запуск не укладывался в 10 минут
-    client = Groq(api_key=GROQ_API_KEY, max_retries=0, timeout=40)
-    vybrat_modeli(client)
-
-    seen_list  = load_seen_posts()
+def collect_news(client, seen_list):
     seen_posts = set(seen_list)
-    obrabotano = []
-
-    # Новости: обрабатываем первыми, чтобы им всегда хватало лимита Groq
     news_obrabotano = []
     news_uzhe = None
     try:
@@ -1142,25 +1212,27 @@ def rezhim_obychnyy(tolko_novosti=False):
         if send_news(novosti):
             OTCHET["novosti"] = len(novosti)
             OTCHET["avto"] = sum(1 for g in novosti if g.get("status") == "да")
-            obrabotano.extend(news_obrabotano)
+            seen_list.extend(news_obrabotano)
             if news_uzhe is not None:
                 with open(NEWS_LOG, "w", encoding="utf-8") as f:
                     json.dump(news_uzhe[-1000:], f, ensure_ascii=False)
         else:
             OTCHET["zametki"].append("лист gazeta не принял новости — повтор в следующий запуск")
     else:
-        obrabotano.extend(news_obrabotano)
+        seen_list.extend(news_obrabotano)
         if news_uzhe is not None:
             with open(NEWS_LOG, "w", encoding="utf-8") as f:
                 json.dump(news_uzhe[-1000:], f, ensure_ascii=False)
 
+
+def scout_feeds(seen_posts):
     print("=" * 64)
     print("ИСТОЧНИКИ")
     print("=" * 64)
 
     posts = []
-    for source in ([] if tolko_novosti else SOURCES):
-        feed, oshibka = fetch_feed(source)
+    for source in SOURCES:
+        feed, oshibka = fetch_feed(source, popytok=1)
 
         if oshibka:
             print(f"  ✗ {source['name']}: {oshibka}")
@@ -1170,7 +1242,9 @@ def rezhim_obychnyy(tolko_novosti=False):
 
         novyh = 0
         for entry in feed.entries:
-            post_id = getattr(entry, "yt_videoid", getattr(entry, "id", entry.link))
+            if not getattr(entry, "link", None) or not getattr(entry, "title", None):
+                continue
+            post_id = getattr(entry, "yt_videoid", None) or getattr(entry, "id", None) or entry.link
             if post_id in seen_posts:
                 continue
             syroy = getattr(entry, "summary", "")
@@ -1185,6 +1259,8 @@ def rezhim_obychnyy(tolko_novosti=False):
                 "istochnik": source["name"],
                 "pro": source.get("pro", ""),
                 "guide_host": source.get("guide_host"),
+                "yt_handle": source.get("yt"),
+                "yt_id": getattr(entry, "yt_videoid", None),
             })
             novyh += 1
 
@@ -1195,65 +1271,129 @@ def rezhim_obychnyy(tolko_novosti=False):
     print("=" * 64)
     print(f"Новых постов для проверки: {len(posts)}")
 
-    ai_results = []
+    return posts
 
-    if datetime.now(timezone.utc) < SEARCH_START and posts:
-        print("До начала поиска посты помечаю прочитанными без ИИ,")
-        print("весь лимит ИИ отдаю новостям.")
-        obrabotano.extend(p["id"] for p in posts if not p["guide_host"])
-        OTCHET["zametki"].append(f"до начала поиска: {len(posts)} постов пропущено без ИИ")
-        posts = []
 
-    for post in posts:
-        if post["guide_host"]:
-            candidate = guide_candidate(post)
-            if candidate:
-                ai_results.append(candidate)
-            obrabotano.append(post["id"])
-            continue
+def collect_scout(client, seen_list, state):
+    posts = scout_feeds(set(seen_list))
+    if datetime.now(timezone.utc) < SEARCH_START:
+        return True
+    live, done = sq.ingest(state, posts, KEYWORDS, guide_candidate, set(seen_list))
+    sq.checkpoint(state)  # before any remote classification or delivery
+    send, finish = {}, set()
+    direct = set()
 
-        content = (post["title"] + " " + post["text"]).lower()
-
-        if not any(word in content for word in KEYWORDS):
-            obrabotano.append(post["id"])
-            continue
-
-        print(f"Анализируем: {post['title'][:80]}")
-        result = analyze_with_ai(client, post)
-
-        if result is None:
-            # Ошибка ИИ. Пост НЕ помечаем прочитанным — вернёмся завтра.
-            print("  Откладываем пост до следующего запуска.")
-            continue
-
-        if result is False:
-            print("  Отбраковано ИИ (мусор или слух).")
-            obrabotano.append(post["id"])
+    for k, row in state["pending"].items():
+        if row.get("ready"):
+            if row.get("delivery_after", 0) <= state["turn"]:
+                send[k] = row["ready"]
+                if row.get("direct"):
+                    direct.add(k)
         else:
-            print(f"  ✅ Кандидат: {result.get('name', 'без названия')}")
-            ai_results.append(result)
-            obrabotano.append(post["id"])
+            classify = guide_candidate if row["guide_host"] else direct_video_reference
+            c = classify(live[k]) if k in live else None
+            if c is None:
+                c = classify(sq.replay_guide(row))
+            if c:
+                send[k] = c
+                direct.add(k)
+                row["direct"] = True
 
-        time.sleep(2)
+    for k in sq.candidates(state, live):
+        if k in send:
+            continue
+        if not ai_available() or client is None:
+            break
+        result = analyze_with_ai(client, live[k])
+        if result is None:
+            row = state["pending"][k]
+            row["tries"] += 1
+            row["after"] = state["turn"] + min(16, 2 ** min(4, row["tries"]))
+        elif result is False:
+            finish.add(k)
+        else:
+            send[k] = result
 
-    if ai_results:
-        print(f"\nОтправляю кандидатов: {len(ai_results)}")
-        lifecycle = os.environ.get("COLLECTPIN_QUEUE_BACKEND") == "lifecycle"
-        if not send_to_sheet(scout_queue_items(ai_results, lifecycle)):
-            print("Отправка не удалась. Список прочитанного НЕ сохраняю,")
-            print("чтобы находки не потерялись — попробуем в следующий раз.")
-            OTCHET["zametki"].append("Таблица не приняла находки — повтор в следующий запуск")
-            zapisat_otchet("obychnyy")
-            sys.exit(1)
-        OTCHET["nahodki"] = len(ai_results)
+    # Preserve the exact pending item across an ambiguous delivery or expired RSS.
+    # No raw feed bodies, webhook credentials or prompts are stored.
+    for k, item in send.items():
+        state["pending"][k]["ready"] = {field: item[field] for field in
+            ("category", "name", "region", "coord_x", "coord_y", "evidence", "source_url", "image_url")
+            if field in item}
+    sq.checkpoint(state)
+    # Lifecycle v2 rejects >100 items or >300k characters. Keep every ready row
+    # durable, and submit one bounded batch per run. A long outage must not make
+    # the whole recovered queue invalid forever.
+    submitted = []
+    size = 0
+    for k in send:
+        n = len(json.dumps(state["pending"][k]["ready"], ensure_ascii=True)) + 100
+        if n > 200000:
+            OTCHET["zametki"].append("одна сохранённая находка превышает размер пакета; нужна ручная проверка")
+            continue
+        if len(submitted) >= 50 or size + n > 200000:
+            break
+        submitted.append(k)
+        size += n
+    ok = not submitted or send_to_sheet(scout_queue_items([state["pending"][k]["ready"] for k in submitted],
+                                      os.environ.get("COLLECTPIN_QUEUE_BACKEND") == "lifecycle"))
+    if ok:
+        OTCHET["nahodki"] = len(submitted)
+        for k in submitted:
+            state["delivered"][k] = True
+        finish.update(submitted)
+    elif submitted:
+        for k in submitted:
+            row = state["pending"][k]
+            failures = row["delivery_tries"] = row.get("delivery_tries", 0) + 1
+            row["delivery_after"] = state["turn"] + 2 ** min(4, failures - 1)
+        OTCHET["zametki"].append("sbor_ai не подтвердил приём; ссылки сохранены для повтора")
+    for k in finish:
+        done.extend(state["pending"].pop(k)["ids"])
+    seen_list.extend(done)
+    sq.checkpoint(state)
+    OTCHET["direct"] = len(direct.intersection(submitted)) if ok else 0
+    OTCHET["pending"] = len(state["pending"])
+    OTCHET["off_feed"] = sum(k not in live for k in state["pending"])
+    return ok
+
+
+def rezhim_obychnyy(tolko_novosti=False):
+    global AI_LANE, AI_LIMIT, II_STOP
+    seen_list = load_seen_posts()
+    client = None
+    if GROQ_API_KEY:
+        client = Groq(api_key=GROQ_API_KEY, max_retries=0, timeout=20)
+        vybrat_modeli(client)
     else:
-        print("\nКандидатов нет — отправлять нечего.")
+        II_STOP = True
+        OTCHET["zametki"].append("нет ключа ИИ; прямые гайды обрабатываются без него")
 
-    seen_list.extend(obrabotano)
-    save_seen_posts(seen_list)
+    state = None if tolko_novosti else sq.read_state()
+    if state is not None:
+        state["turn"] += 1
+        sq.checkpoint(state)
+    # First turn + two of every three ordinary turns start with finds; one starts
+    # with news. First lane gets at most four HTTP completion attempts (including
+    # model failovers); second gets remaining budget, never more than 12 combined.
+    lanes = (["news"] if tolko_novosti else
+             (["news", "sbor"] if state["turn"] % 3 == 0 else ["sbor", "news"]))
+    delivery_ok = True
+    for index, lane in enumerate(lanes):
+        AI_LANE = lane
+        AI_LIMIT = 4 if index == 0 and len(lanes) > 1 and NEWS_WEBHOOK_URL else NEWS_ZA_RAZ
+        if lane == "news":
+            collect_news(client, seen_list)
+        else:
+            delivery_ok = collect_scout(client, seen_list, state)
+        save_seen_posts(list(dict.fromkeys(seen_list)))
+    for model, reason in MODEL_FAILURES.items():
+        OTCHET["zametki"].append(f"{model}: {reason}")
+    if time.time() - START >= II_DEDLAYN:
+        OTCHET["zametki"].append("достигнут предел времени для ИИ")
     zapisat_otchet("novosti" if tolko_novosti else "obychnyy")
-    print(f"Готово. В списке прочитанного: {len(seen_list[-5000:])}")
-
+    if not delivery_ok or client is None:
+        sys.exit(1)
     # Запуск краснеет, если сломалось важное — GitHub пришлёт письмо
     zhivyh = sum(1 for _, ok, _ in OTCHET["istochniki"] if ok)
     if OTCHET["istochniki"] and zhivyh == 0:

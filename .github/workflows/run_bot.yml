@@ -93,8 +93,16 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          for f in seen_posts.json README.md news_seen.json; do if [ -f "$f" ]; then git add "$f"; fi; done
-          git diff --staged --quiet || (git commit -m "Update seen posts log" && git push)
+          for f in seen_posts.json README.md news_seen.json scout_pending.json; do if [ -f "$f" ]; then git add "$f"; fi; done
+          if git diff --staged --quiet; then exit 0; fi
+          git commit -m "Update seen posts log"
+          # The Telegram workflow also commits to this branch. Keep our queue if
+          # its independent log landed while scanning. Never force or resolve a conflict.
+          for attempt in 1 2 3; do
+            if git push; then exit 0; fi
+            git pull --rebase || exit 1
+          done
+          exit 1
 
   lifecycle-check:
     if: github.event.inputs.rezhim == 'lifecycle_check'
